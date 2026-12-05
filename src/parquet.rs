@@ -60,6 +60,15 @@ pub struct ColumnChunkInfo<'a> {
     pub physical_type: Option<i32>,
     /// `ColumnMetaData.codec` (Parquet compression codec).
     pub codec: Option<i32>,
+    /// `ColumnMetaData.encodings`, the encodings the chunk's pages use, as a set: bit `n` is
+    /// set when encoding `n` is listed, for codes 0 to 62, and bit 63 when any other code is.
+    /// Parquet defines codes 0 to 9.
+    pub encodings: Option<u64>,
+    /// `ColumnMetaData.encoding_stats`: the encodings of the chunk's data pages (V1 and V2)
+    /// that it counts at least once, as a set like [`Self::encodings`]. Unlike `encodings`,
+    /// which some writers fill with the dictionary page's encoding too, it names data pages
+    /// only.
+    pub data_page_encodings: Option<u64>,
     /// `ColumnMetaData.num_values`, including nulls.
     pub num_values: Option<i64>,
     /// `ColumnChunk.file_offset` (deprecated by most writers).
@@ -284,6 +293,7 @@ fn visit_column_metadata<'a>(
     while let Some(field) = meta.next_field()? {
         match field.id {
             1 => info.physical_type = i32_field(&mut meta, field)?,
+            2 => info.encodings = encoding_set(&mut meta, field).map(Some)?,
             3 => info.flat_name = flat_path(&mut meta, field)?,
             4 => info.codec = i32_field(&mut meta, field)?,
             5 => info.num_values = i64_field(&mut meta, field)?,
@@ -295,11 +305,56 @@ fn visit_column_metadata<'a>(
                 field.expect(WireType::Struct)?;
                 visit_statistics(&mut meta, info)?;
             }
+            13 => info.data_page_encodings = data_page_encodings(&mut meta, field).map(Some)?,
             14 => info.bloom_filter_offset = i64_field(&mut meta, field)?,
             _ => meta.skip(field.kind)?,
         }
     }
     Ok(())
+}
+
+/// `encodings`, a list of codes, as the set [`ColumnChunkInfo::encodings`] describes.
+fn encoding_set(reader: &mut Reader<'_>, field: Field) -> Result<u64> {
+    field.expect(WireType::List)?;
+    let header = reader.list_header()?;
+    if header.element != WireType::I32 {
+        return Err(Error::UnexpectedWireType);
+    }
+    let mut set = 0;
+    for _ in 0..header.len {
+        set |= encoding_bit(reader.i32()?);
+    }
+    Ok(set)
+}
+
+/// Encoding `code`'s bit in a set of encodings.
+fn encoding_bit(code: i32) -> u64 {
+    let bit = u32::try_from(code).ok().filter(|&bit| bit < 63);
+    1 << bit.unwrap_or(63)
+}
+
+/// `encoding_stats`, a list of `PageEncodingStats`, as the set of encodings its data pages use.
+fn data_page_encodings(reader: &mut Reader<'_>, field: Field) -> Result<u64> {
+    /// `PageType.DATA_PAGE` and `PageType.DATA_PAGE_V2`.
+    const DATA_PAGES: [i32; 2] = [0, 3];
+    let mut set = 0;
+    for _ in 0..struct_list(reader, field)? {
+        let mut stats = reader.structure()?;
+        let (mut page_type, mut encoding, mut count) = (None, None, None);
+        while let Some(field) = stats.next_field()? {
+            match field.id {
+                1 => page_type = i32_field(&mut stats, field)?,
+                2 => encoding = i32_field(&mut stats, field)?,
+                3 => count = i32_field(&mut stats, field)?,
+                _ => stats.skip(field.kind)?,
+            }
+        }
+        let data = page_type.is_some_and(|t| DATA_PAGES.contains(&t));
+        if let (true, Some(encoding), Some(1..)) = (data, encoding, count) {
+            set |= encoding_bit(encoding);
+        }
+    }
+    Ok(set)
 }
 
 /// `path_in_schema`: the single component of a flat column, else `None`.

@@ -5,6 +5,20 @@ All notable changes to this crate are documented here. The format follows
 follows [Semantic Versioning](https://semver.org/) (pre-1.0: a minor bump may
 break the API).
 
+## [0.4.0] - 2026-12-05
+
+### Breaking
+
+- `parquet::ColumnChunkInfo` has two new public fields, so struct literals need them or
+  `..Default::default()`.
+
+### Added
+
+- `parquet::ColumnChunkInfo::encodings`: `ColumnMetaData.encodings`, the encodings a chunk's
+  pages use, as a bit set of encoding codes.
+- `parquet::ColumnChunkInfo::data_page_encodings`: the encodings of a chunk's data pages, from
+  `ColumnMetaData.encoding_stats`, as the same kind of set.
+
 ## [0.3.0] - 2026-11-23
 
 First release prepared for crates.io.
