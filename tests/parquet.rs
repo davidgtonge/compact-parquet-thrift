@@ -24,6 +24,7 @@ fn inspect(bytes: &[u8], expected_rows: i64, expected_columns: u64) {
         assert!(column.compressed_size.unwrap() >= 0);
         assert!(column.data_page_offset.unwrap() >= 4);
         assert!(column.codec.is_some());
+        assert!(column.encodings.is_some_and(|set| set != 0));
         visited += 1;
         Ok(())
     })
@@ -104,6 +105,99 @@ fn scan_footer_attaches_num_rows_written_before_columns() {
 #[test]
 fn scan_footer_wide_row_group_with_num_rows_first() {
     assert_scanned_row_group(600, true);
+}
+
+#[test]
+fn scan_footer_gives_a_chunks_encodings_as_a_set() {
+    let scan = |codes: Option<&[i32]>| {
+        let metadata = write_encodings_metadata(codes);
+        let mut encodings = None;
+        scan_footer(&metadata, |column| {
+            encodings = Some(column.encodings);
+            Ok(())
+        })
+        .unwrap();
+        encodings.unwrap()
+    };
+    assert_eq!(scan(None), None);
+    assert_eq!(scan(Some(&[])), Some(0));
+    // PLAIN, RLE_DICTIONARY and DELTA_BYTE_ARRAY, one twice; then codes past the set's bits.
+    assert_eq!(scan(Some(&[0, 8, 7, 8])), Some(1 | 1 << 7 | 1 << 8));
+    assert_eq!(scan(Some(&[62])), Some(1 << 62));
+    assert_eq!(scan(Some(&[63, -1, i32::MAX])), Some(1 << 63));
+    assert_eq!(scan(Some(&[2, 100])), Some(1 << 2 | 1 << 63));
+}
+
+#[test]
+fn scan_footer_gives_the_encodings_of_data_pages_from_their_stats() {
+    let scan = |stats: Option<&[(i32, i32, i32)]>| {
+        let metadata = write_metadata(None, stats);
+        let mut encodings = None;
+        scan_footer(&metadata, |column| {
+            encodings = Some(column.data_page_encodings);
+            Ok(())
+        })
+        .unwrap();
+        encodings.unwrap()
+    };
+    assert_eq!(scan(None), None);
+    assert_eq!(scan(Some(&[])), Some(0));
+    // (page type, encoding, count): the dictionary page (type 2) and counts of 0 do not count;
+    // V1 (0) and V2 (3) data pages do.
+    let stats = [(2, 0, 1), (0, 8, 4), (3, 7, 1), (0, 0, 0), (1, 6, 1)];
+    assert_eq!(scan(Some(&stats)), Some(1 << 7 | 1 << 8));
+    assert_eq!(scan(Some(&[(0, 0, 3), (0, 99, 1)])), Some(1 | 1 << 63));
+}
+
+/// Metadata of one chunk, its `encodings` field written with `codes` if given.
+fn write_encodings_metadata(codes: Option<&[i32]>) -> Vec<u8> {
+    write_metadata(codes, None)
+}
+
+/// Metadata of one chunk, with its `encodings` and `encoding_stats` (page type, encoding,
+/// count) if given.
+fn write_metadata(codes: Option<&[i32]>, stats: Option<&[(i32, i32, i32)]>) -> Vec<u8> {
+    let mut output = vec![0u8; 1024];
+    let written = {
+        let mut w = Writer::new(SliceSink::new(&mut output));
+        w.structure(|w| {
+            w.field_header(4, WireType::List)?;
+            w.list_header(WireType::Struct, 1)?;
+            w.structure(|w| {
+                w.field_header(1, WireType::List)?;
+                w.list_header(WireType::Struct, 1)?;
+                w.structure(|w| {
+                    w.field_struct(3, |w| {
+                        w.field_i32(1, 1)?;
+                        if let Some(codes) = codes {
+                            w.field_header(2, WireType::List)?;
+                            w.list_header(WireType::I32, codes.len() as u32)?;
+                            for &code in codes {
+                                w.i32(code)?;
+                            }
+                        }
+                        w.field_i32(4, 0)?;
+                        if let Some(stats) = stats {
+                            w.field_header(13, WireType::List)?;
+                            w.list_header(WireType::Struct, stats.len() as u32)?;
+                            for &(page_type, encoding, count) in stats {
+                                w.structure(|w| {
+                                    w.field_i32(1, page_type)?;
+                                    w.field_i32(2, encoding)?;
+                                    w.field_i32(3, count)
+                                })?;
+                            }
+                        }
+                        Ok(())
+                    })
+                })
+            })
+        })
+        .unwrap();
+        w.into_inner().len()
+    };
+    output.truncate(written);
+    output
 }
 
 fn assert_scanned_row_group(columns: u32, rows_before_columns: bool) {

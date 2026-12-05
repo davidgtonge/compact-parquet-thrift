@@ -28,7 +28,7 @@ walks a Parquet footer byte by byte, then decodes pages into a row.
 
 ```toml
 [dependencies]
-compact-parquet-thrift = "0.2"
+compact-parquet-thrift = "0.4"
 ```
 
 Thrift Compact round trip:
