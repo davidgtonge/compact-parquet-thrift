@@ -5,6 +5,19 @@ All notable changes to this crate are documented here. The format follows
 follows [Semantic Versioning](https://semver.org/) (pre-1.0: a minor bump may
 break the API).
 
+## [0.4.2] - Unreleased
+
+### Changed
+
+- Faster footer scans: about a quarter fewer instructions on a large footer (`scan_footer`
+  on a 2.4 MB footer of 23,730 column chunks: 54.1M to 40.3M on arm64). Same results.
+  - `Reader::var_u64` (and so every integer and length) reads a one-byte varint inline, and a
+    longer one with a single bounds check when ten bytes remain, rather than one per byte.
+  - The scan reads each column chunk in place into one buffer per scan, instead of setting
+    up a 512-chunk buffer per row group and copying each chunk into it.
+  - `StructReader::next_field` is always inlined, and `Reader::list_header` may be.
+- A varint read that fails no longer moves the cursor.
+
 ## [0.4.1] - 2026-12-19
 
 ### Added

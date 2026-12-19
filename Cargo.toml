@@ -1,6 +1,6 @@
 [package]
 name = "compact-parquet-thrift"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 rust-version = "1.83"
 license = "MIT OR Apache-2.0"
