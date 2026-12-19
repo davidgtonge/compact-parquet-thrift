@@ -9,8 +9,8 @@
     clippy::too_many_lines
 )]
 
-use compact_parquet_thrift::parquet::{footer_range, scan_footer};
-use compact_parquet_thrift::{SliceSink, WireType, Writer};
+use compact_parquet_thrift::parquet::{footer_range, scan_footer, scan_footer_with};
+use compact_parquet_thrift::{Error, Reader, SliceSink, WireType, Writer};
 
 fn inspect(bytes: &[u8], expected_rows: i64, expected_columns: u64) {
     assert_eq!(&bytes[..4], b"PAR1");
@@ -51,6 +51,113 @@ fn genuine_nested_parquet_file() {
         3,
         7,
     );
+}
+
+/// The metadata of a file of `bytes`.
+fn metadata_of(bytes: &[u8]) -> &[u8] {
+    let tail: &[u8; 8] = bytes[bytes.len() - 8..].try_into().unwrap();
+    let range = footer_range(bytes.len() as u64, tail).unwrap();
+    &bytes[range.start as usize..range.end as usize]
+}
+
+/// The schema element counts are DuckDB's (`parquet_schema`).
+#[test]
+fn scan_footer_with_reads_a_genuine_files_schema_in_the_same_walk() {
+    for (bytes, elements) in [
+        (
+            &include_bytes!("fixtures/list_field_values_file.parquet")[..],
+            18,
+        ),
+        (
+            &include_bytes!("fixtures/list_nested_struct_file.parquet")[..],
+            14,
+        ),
+    ] {
+        let metadata = metadata_of(bytes);
+        let (mut plain, mut with) = (Vec::new(), Vec::new());
+        let summary = scan_footer(metadata, |column| {
+            plain.push(column);
+            Ok(())
+        })
+        .unwrap();
+        let mut schema = None;
+        let summary_with = scan_footer_with(
+            metadata,
+            |column| {
+                with.push(column);
+                Ok(())
+            },
+            |field, value| {
+                if field.id == 2 {
+                    let list = Reader::new(value).list_header()?;
+                    assert_eq!(list.element, WireType::Struct);
+                    schema = Some(list.len);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(summary_with, summary);
+        assert_eq!(with, plain);
+        assert_eq!(schema, Some(elements));
+    }
+}
+
+#[test]
+fn scan_footer_with_hands_over_each_field_it_does_not_read_whole() {
+    let mut output = vec![0u8; 1024];
+    let written = {
+        let mut w = Writer::new(SliceSink::new(&mut output));
+        w.structure(|w| {
+            w.field_i32(1, 2)?;
+            w.field_header(2, WireType::List)?;
+            w.list_header(WireType::Struct, 2)?;
+            w.structure(|w| w.field_binary(4, b"root"))?;
+            w.structure(|w| w.field_binary(4, b"id"))?;
+            w.field_i64(3, 10)?;
+            w.field_header(4, WireType::List)?;
+            w.list_header(WireType::Struct, 0)?;
+            w.field_binary(6, b"writer 1.0")?;
+            w.field_bool(20, true)
+        })
+        .unwrap();
+        w.into_inner().len()
+    };
+    let metadata = &output[..written];
+    let mut fields = Vec::new();
+    let summary = scan_footer_with(
+        metadata,
+        |_| Ok(()),
+        |field, value| {
+            fields.push((field.id, field.kind, value));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!((summary.version, summary.num_rows), (Some(2), Some(10)));
+    let ids: Vec<_> = fields.iter().map(|&(id, _, _)| id).collect();
+    assert_eq!(ids, [2, 6, 20]);
+    let mut schema = Reader::new(fields[0].2);
+    assert_eq!(schema.list_header().unwrap().len, 2);
+    for name in ["root", "id"] {
+        let mut element = schema.structure().unwrap();
+        let field = element.next_field().unwrap().unwrap();
+        assert_eq!((field.id, element.string().unwrap()), (4, name));
+        assert!(element.next_field().unwrap().is_none());
+    }
+    assert_eq!(schema.remaining(), 0);
+    assert_eq!(Reader::new(fields[1].2).string(), Ok("writer 1.0"));
+    assert_eq!((fields[2].1, fields[2].2), (WireType::BoolTrue, &[][..]));
+
+    let stopped = scan_footer_with(
+        metadata,
+        |_| panic!("the scan stops at the schema, before the row groups"),
+        |field, _| match field.id {
+            2 => Err(Error::UnexpectedStop),
+            _ => Ok(()),
+        },
+    );
+    assert_eq!(stopped, Err(Error::UnexpectedStop));
 }
 
 #[test]
