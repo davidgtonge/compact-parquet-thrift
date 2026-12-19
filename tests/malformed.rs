@@ -85,6 +85,46 @@ fn thrift_reader_rejects_garbage() {
     }
 }
 
+/// A varint byte by byte, as the Compact Protocol defines it: its value and length.
+fn reference_varint(input: &[u8]) -> Result<(u64, usize), compact_parquet_thrift::Error> {
+    use compact_parquet_thrift::Error;
+    let mut value = 0;
+    for (index, &b) in input.iter().enumerate().take(10) {
+        if index == 9 && b > 1 {
+            return Err(Error::InvalidVarint);
+        }
+        value |= u64::from(b & 0x7f) << (7 * index);
+        if b < 0x80 {
+            return Ok((value, index + 1));
+        }
+    }
+    Err(if input.len() < 10 {
+        Error::EndOfInput
+    } else {
+        Error::InvalidVarint
+    })
+}
+
+/// Random varints, mostly with continuation bits and cut anywhere, read as the reference reads
+/// them, whether ten bytes follow their start or fewer.
+#[test]
+fn varints_match_a_byte_by_byte_reference() {
+    let mut rng = Rng(0x5851_f42d_4c95_7f2d);
+    for _ in 0..CASES * 10 {
+        let len = rng.below(16);
+        let input: Vec<u8> = (0..len)
+            .map(|_| match rng.below(4) {
+                0 => rng.next().to_le_bytes()[0] & 0x7f,
+                1 => u8::try_from(rng.below(3)).unwrap(),
+                _ => rng.next().to_le_bytes()[0] | 0x80,
+            })
+            .collect();
+        let mut reader = Reader::new(&input);
+        let read = reader.var_u64().map(|value| (value, reader.position()));
+        assert_eq!(read, reference_varint(&input), "{input:02x?}");
+    }
+}
+
 #[test]
 fn footer_scan_rejects_mutated_files() {
     let mut rng = Rng(0x0123_4567_89ab_cdef);

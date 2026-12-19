@@ -1,6 +1,7 @@
 use core::ops::{Deref, DerefMut};
 
 use crate::protocol::{unzigzag_u64, Error, Result, WireType};
+use crate::varint;
 
 /// A zero-copy cursor over a complete, borrowed byte window.
 ///
@@ -101,6 +102,10 @@ impl StructReader<'_, '_> {
     /// # Errors
     ///
     /// Truncated input, an invalid type tag, or a field ID that overflows `i16`.
+    // Inlined: it runs once per field, and its caller dispatches on the result. A hint is
+    // not enough for the footer scan's struct visitors.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub fn next_field(&mut self) -> Result<Option<Field>> {
         if self.ended {
             return Ok(None);
@@ -229,19 +234,28 @@ impl<'a> Reader<'a> {
     ///
     /// [`Error::EndOfInput`] if truncated, [`Error::InvalidVarint`] if longer
     /// than ten bytes or wider than 64 bits.
+    #[inline]
     pub fn var_u64(&mut self) -> Result<u64> {
-        let mut result = 0_u64;
-        for shift in (0..=63).step_by(7) {
-            let b = self.byte()?;
-            if shift == 63 && b > 1 {
-                return Err(Error::InvalidVarint);
-            }
-            result |= u64::from(b & 0x7f) << shift;
-            if b & 0x80 == 0 {
-                return Ok(result);
-            }
+        // Most varints are one byte: small values, lengths and list sizes.
+        if let Some(&b @ 0..=0x7f) = self.input.get(self.offset) {
+            self.offset += 1;
+            return Ok(u64::from(b));
         }
-        Err(Error::InvalidVarint)
+        self.var_u64_long()
+    }
+
+    /// [`Self::var_u64`] longer than a byte, or at the end of the window. Out of line, so
+    /// that `var_u64` stays small enough to inline everywhere.
+    #[inline(never)]
+    fn var_u64_long(&mut self) -> Result<u64> {
+        let rest = self.input.get(self.offset..).unwrap_or_default();
+        // With ten bytes left, the decode has no bounds checks and unrolls.
+        let (value, len) = match rest.first_chunk::<{ varint::MAX_LEN }>() {
+            Some(window) => uleb128(window),
+            None => uleb128(rest),
+        }?;
+        self.offset += len;
+        Ok(value)
     }
 
     /// Unsigned varint that must fit in 32 bits.
@@ -344,6 +358,7 @@ impl<'a> Reader<'a> {
     /// # Errors
     ///
     /// Truncated input, a malformed length or an invalid element type.
+    #[inline]
     pub fn list_header(&mut self) -> Result<ListHeader> {
         let b = self.byte()?;
         let len = if b >> 4 == 15 {
@@ -482,4 +497,24 @@ impl<'a> Reader<'a> {
         }
         Ok(())
     }
+}
+
+/// The ULEB128 varint at the front of `bytes`: its value and length.
+fn uleb128(bytes: &[u8]) -> Result<(u64, usize)> {
+    let mut value = 0_u64;
+    for (index, &b) in bytes.iter().take(varint::MAX_LEN).enumerate() {
+        value |= u64::from(b & 0x7f) << (7 * index);
+        if b & 0x80 == 0 {
+            // The tenth byte may only contribute bit 63.
+            if index == varint::MAX_LEN - 1 && b > 1 {
+                return Err(Error::InvalidVarint);
+            }
+            return Ok((value, index + 1));
+        }
+    }
+    Err(if bytes.len() < varint::MAX_LEN {
+        Error::EndOfInput
+    } else {
+        Error::InvalidVarint
+    })
 }
