@@ -5,6 +5,15 @@ All notable changes to this crate are documented here. The format follows
 follows [Semantic Versioning](https://semver.org/) (pre-1.0: a minor bump may
 break the API).
 
+## [0.4.1] - Unreleased
+
+### Added
+
+- `parquet::scan_footer_with`: `scan_footer` that also hands a callback each `FileMetaData`
+  field the scan does not read itself (such as the schema), with the field's header and its
+  value's bytes, so a caller reads the schema and the row groups in one walk of the footer.
+  `scan_footer` is now `scan_footer_with` with a callback that ignores them.
+
 ## [0.4.0] - 2026-12-05
 
 ### Breaking

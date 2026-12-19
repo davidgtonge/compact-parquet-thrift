@@ -104,7 +104,8 @@ pub struct ColumnChunkInfo<'a> {
 }
 
 /// Visit one `ColumnChunkInfo` at a time instead of collecting a Vec.
-/// Schema parsing and full compatibility validation belong to an upper layer.
+/// Schema parsing and full compatibility validation belong to an upper layer,
+/// which can read the schema in the same walk with [`scan_footer_with`].
 ///
 /// # Errors
 ///
@@ -112,7 +113,24 @@ pub struct ColumnChunkInfo<'a> {
 /// returned by `visit` (which stops the scan).
 pub fn scan_footer<'a>(
     metadata: &'a [u8],
+    visit: impl FnMut(ColumnChunkInfo<'a>) -> Result<()>,
+) -> Result<FooterSummary> {
+    scan_footer_with(metadata, visit, |_, _| Ok(()))
+}
+
+/// [`scan_footer`], also handing `other` each `FileMetaData` field the scan does not read
+/// itself (all but `version`, `num_rows` and `row_groups`) as the scan reaches it: the field's
+/// header and its value's bytes, as [`Reader::raw_value`] gives them, for a fresh [`Reader`]
+/// (a boolean's value is in its header). For a caller that needs one of those fields, such as
+/// the schema, without a second walk of the row groups.
+///
+/// # Errors
+///
+/// As [`scan_footer`], and any error `other` returns (which stops the scan).
+pub fn scan_footer_with<'a>(
+    metadata: &'a [u8],
     mut visit: impl FnMut(ColumnChunkInfo<'a>) -> Result<()>,
+    mut other: impl FnMut(Field, &'a [u8]) -> Result<()>,
 ) -> Result<FooterSummary> {
     let mut reader = Reader::new(metadata);
     let mut root = reader.structure()?;
@@ -132,7 +150,7 @@ pub fn scan_footer<'a>(
                         .ok_or(Error::IntegerOverflow)?;
                 }
             }
-            _ => root.skip(field.kind)?,
+            _ => other(field, root.raw_value(field.kind)?)?,
         }
     }
     Ok(summary)
