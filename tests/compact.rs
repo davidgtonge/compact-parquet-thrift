@@ -177,6 +177,57 @@ fn malformed_input_is_rejected() {
     assert_eq!(Reader::new(&[1, 0xff]).string(), Err(Error::InvalidUtf8));
 }
 
+/// A varint is read the same with ten or more bytes left after its start (one bounds
+/// check, unrolled) as with only its own bytes left (checked byte by byte).
+#[test]
+fn varints_of_every_length_read_back_with_and_without_bytes_after() {
+    let values = (0..64).flat_map(|bit| [1u64 << bit, (1u64 << bit) - 1, !0 >> bit]);
+    for value in values.chain([0, u64::MAX]) {
+        let mut encoded = [0u8; 10];
+        let len = {
+            let mut w = Writer::new(SliceSink::new(&mut encoded));
+            w.var_u64(value).unwrap();
+            w.into_inner().as_written().len()
+        };
+        let mut padded = [0xff_u8; 24];
+        padded[..len].copy_from_slice(&encoded[..len]);
+        for input in [&encoded[..len], &padded[..]] {
+            let mut r = Reader::new(input);
+            assert_eq!(r.var_u64(), Ok(value), "{value:#x} in {input:02x?}");
+            assert_eq!(r.position(), len);
+        }
+        // Cut short, it needs more bytes, whichever way it is read.
+        for cut in 0..len {
+            assert_eq!(
+                Reader::new(&encoded[..cut]).var_u64(),
+                Err(Error::EndOfInput)
+            );
+        }
+    }
+}
+
+#[test]
+fn varints_past_64_bits_are_rejected_with_bytes_after() {
+    let mut tenth_byte_one = [0xff_u8; 12];
+    tenth_byte_one[9] = 1;
+    assert_eq!(Reader::new(&tenth_byte_one).var_u64(), Ok(u64::MAX));
+    let mut tenth_byte_two = tenth_byte_one;
+    tenth_byte_two[9] = 2;
+    assert_eq!(
+        Reader::new(&tenth_byte_two).var_u64(),
+        Err(Error::InvalidVarint)
+    );
+    assert_eq!(
+        Reader::new(&[0x80; 16]).var_u64(),
+        Err(Error::InvalidVarint)
+    );
+    // An i32 that needs more than 32 bits, followed by a valid field.
+    assert_eq!(
+        Reader::new(&[0x80, 0x80, 0x80, 0x80, 0x10, 0x15, 0x02, 0x00]).i32(),
+        Err(Error::IntegerOverflow)
+    );
+}
+
 #[test]
 fn nested_skip_has_bounded_depth() {
     let mut r = Reader::with_max_depth(&[0x1c, 0x00, 0x00], 1);
