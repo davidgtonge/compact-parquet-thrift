@@ -214,6 +214,135 @@ fn scan_footer_wide_row_group_with_num_rows_first() {
     assert_scanned_row_group(600, true);
 }
 
+/// Every chunk is read into a buffer the scan reuses across row groups: a bare chunk after a
+/// full one must not keep any of the full one's fields, in narrow and in wide row groups.
+#[test]
+fn scan_footer_starts_each_chunk_afresh() {
+    use compact_parquet_thrift::parquet::ColumnChunkInfo;
+    let full = |row_group, index| ColumnChunkInfo {
+        row_group,
+        index,
+        external_file: Some(b"elsewhere".as_slice()),
+        flat_name: Some(b"n".as_slice()),
+        physical_type: Some(2),
+        codec: Some(1),
+        encodings: Some(1 << 8),
+        data_page_encodings: Some(1),
+        num_values: Some(7),
+        file_offset: Some(300),
+        data_page_offset: Some(200),
+        dictionary_page_offset: Some(100),
+        compressed_size: Some(150),
+        uncompressed_size: Some(250),
+        offset_index_offset: Some(400),
+        column_index_offset: Some(500),
+        bloom_filter_offset: Some(600),
+        row_group_rows: Some(7),
+        min: Some(b"a".as_slice()),
+        max: Some(b"z".as_slice()),
+        min_value: Some(b"b".as_slice()),
+        max_value: Some(b"y".as_slice()),
+        null_count: Some(2),
+        distinct_count: Some(3),
+    };
+    let bare = |row_group, index| ColumnChunkInfo {
+        row_group,
+        index,
+        physical_type: Some(1),
+        codec: Some(0),
+        row_group_rows: Some(9),
+        ..ColumnChunkInfo::default()
+    };
+    for columns in [3, 600] {
+        let metadata = write_full_then_bare_row_groups(columns);
+        let mut seen = Vec::new();
+        scan_footer(&metadata, |column| {
+            seen.push(column);
+            Ok(())
+        })
+        .unwrap();
+        let expected: Vec<_> = (0..columns)
+            .map(|index| full(0, index))
+            .chain((0..columns).map(|index| bare(1, index)))
+            .collect();
+        assert_eq!(seen, expected, "{columns} columns");
+    }
+}
+
+/// Two row groups of `columns` chunks: the first's chunks have every field the scan reads,
+/// the second's only a type and a codec.
+fn write_full_then_bare_row_groups(columns: u32) -> Vec<u8> {
+    let mut output = vec![0u8; 256 * 1024];
+    let written = {
+        let mut w = Writer::new(SliceSink::new(&mut output));
+        w.structure(|w| {
+            w.field_header(4, WireType::List)?;
+            w.list_header(WireType::Struct, 2)?;
+            w.structure(|w| {
+                w.field_header(1, WireType::List)?;
+                w.list_header(WireType::Struct, columns)?;
+                for _ in 0..columns {
+                    w.structure(|w| {
+                        w.field_binary(1, b"elsewhere")?;
+                        w.field_i64(2, 300)?;
+                        w.field_struct(3, |w| {
+                            w.field_i32(1, 2)?;
+                            w.field_header(2, WireType::List)?;
+                            w.list_header(WireType::I32, 1)?;
+                            w.i32(8)?;
+                            w.field_header(3, WireType::List)?;
+                            w.list_header(WireType::Binary, 1)?;
+                            w.binary(b"n")?;
+                            w.field_i32(4, 1)?;
+                            w.field_i64(5, 7)?;
+                            w.field_i64(6, 250)?;
+                            w.field_i64(7, 150)?;
+                            w.field_i64(9, 200)?;
+                            w.field_i64(11, 100)?;
+                            w.field_struct(12, |w| {
+                                w.field_binary(1, b"z")?;
+                                w.field_binary(2, b"a")?;
+                                w.field_i64(3, 2)?;
+                                w.field_i64(4, 3)?;
+                                w.field_binary(5, b"y")?;
+                                w.field_binary(6, b"b")
+                            })?;
+                            w.field_header(13, WireType::List)?;
+                            w.list_header(WireType::Struct, 1)?;
+                            w.structure(|w| {
+                                w.field_i32(1, 0)?;
+                                w.field_i32(2, 0)?;
+                                w.field_i32(3, 1)
+                            })?;
+                            w.field_i64(14, 600)
+                        })?;
+                        w.field_i64(4, 400)?;
+                        w.field_i64(6, 500)
+                    })?;
+                }
+                w.field_i64(3, 7)
+            })?;
+            w.structure(|w| {
+                w.field_header(1, WireType::List)?;
+                w.list_header(WireType::Struct, columns)?;
+                for _ in 0..columns {
+                    w.structure(|w| {
+                        w.field_struct(3, |w| {
+                            w.field_i32(1, 1)?;
+                            w.field_i32(4, 0)
+                        })
+                    })?;
+                }
+                w.field_i64(3, 9)
+            })
+        })
+        .unwrap();
+        w.into_inner().len()
+    };
+    output.truncate(written);
+    output
+}
+
 #[test]
 fn scan_footer_gives_a_chunks_encodings_as_a_set() {
     let scan = |codes: Option<&[i32]>| {
