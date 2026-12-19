@@ -127,6 +127,7 @@ pub fn scan_footer<'a>(
 /// # Errors
 ///
 /// As [`scan_footer`], and any error `other` returns (which stops the scan).
+#[allow(clippy::large_stack_arrays)]
 pub fn scan_footer_with<'a>(
     metadata: &'a [u8],
     mut visit: impl FnMut(ColumnChunkInfo<'a>) -> Result<()>,
@@ -135,6 +136,8 @@ pub fn scan_footer_with<'a>(
     let mut reader = Reader::new(metadata);
     let mut root = reader.structure()?;
     let mut summary = FooterSummary::default();
+    // One row group's chunks at a time; set up once, not once per row group.
+    let mut pending = [ColumnChunkInfo::default(); INLINE_COLUMNS];
     while let Some(field) = root.next_field()? {
         match field.id {
             1 => summary.version = i32_field(&mut root, field)?,
@@ -143,7 +146,7 @@ pub fn scan_footer_with<'a>(
                 let len = struct_list(&mut root, field)?;
                 summary.row_groups = len;
                 for rg in 0..len {
-                    let columns = visit_row_group(&mut root, rg, &mut visit)?;
+                    let columns = visit_row_group(&mut root, rg, &mut pending, &mut visit)?;
                     summary.columns = summary
                         .columns
                         .checked_add(u64::from(columns))
@@ -188,10 +191,11 @@ const INLINE_COLUMNS: usize = 512;
 fn visit_row_group<'a>(
     reader: &mut Reader<'a>,
     row_group: u32,
+    pending: &mut [ColumnChunkInfo<'a>],
     visit: &mut impl FnMut(ColumnChunkInfo<'a>) -> Result<()>,
 ) -> Result<u32> {
     let start = reader.position();
-    if let Some(count) = try_inline_row_group(reader, row_group, visit)? {
+    if let Some(count) = try_inline_row_group(reader, row_group, pending, visit)? {
         return Ok(count);
     }
     reader.set_position(start)?;
@@ -202,16 +206,15 @@ fn visit_row_group<'a>(
 // `RowGroup.num_rows` (field 3) follows the column list (field 1), yet every
 // visited column carries it. Buffering a typical row group's columns on the
 // stack avoids a second walk over its bytes.
-#[allow(clippy::large_stack_arrays)]
 fn try_inline_row_group<'a>(
     reader: &mut Reader<'a>,
     row_group: u32,
+    pending: &mut [ColumnChunkInfo<'a>],
     visit: &mut impl FnMut(ColumnChunkInfo<'a>) -> Result<()>,
 ) -> Result<Option<u32>> {
     let mut group = reader.structure()?;
     let mut count = 0;
     let mut rows = None;
-    let mut pending = [ColumnChunkInfo::default(); INLINE_COLUMNS];
     while let Some(field) = group.next_field()? {
         match field.id {
             1 => {
@@ -223,7 +226,7 @@ fn try_inline_row_group<'a>(
                     return Ok(None);
                 };
                 for (index, slot) in (0..count).zip(slots) {
-                    *slot = column_chunk(&mut group, row_group, index, None)?;
+                    column_chunk(&mut group, slot, row_group, index, None)?;
                 }
             }
             3 => rows = i64_field(&mut group, field)?,
@@ -264,8 +267,10 @@ fn emit_row_group_columns<'a>(
     while let Some(field) = group.next_field()? {
         if field.id == 1 {
             count = struct_list(&mut group, field)?;
+            let mut info = ColumnChunkInfo::default();
             for index in 0..count {
-                visit(column_chunk(&mut group, row_group, index, rows)?)?;
+                column_chunk(&mut group, &mut info, row_group, index, rows)?;
+                visit(info)?;
             }
         } else {
             group.skip(field.kind)?;
@@ -274,13 +279,15 @@ fn emit_row_group_columns<'a>(
     Ok(count)
 }
 
+/// Read a `ColumnChunk` into `info`, in place, since the struct is large.
 fn column_chunk<'a>(
     reader: &mut Reader<'a>,
+    info: &mut ColumnChunkInfo<'a>,
     row_group: u32,
     index: u32,
     row_group_rows: Option<i64>,
-) -> Result<ColumnChunkInfo<'a>> {
-    let mut info = ColumnChunkInfo {
+) -> Result<()> {
+    *info = ColumnChunkInfo {
         row_group,
         index,
         row_group_rows,
@@ -293,14 +300,14 @@ fn column_chunk<'a>(
             2 => info.file_offset = i64_field(&mut chunk, field)?,
             3 => {
                 field.expect(WireType::Struct)?;
-                visit_column_metadata(&mut chunk, &mut info)?;
+                visit_column_metadata(&mut chunk, info)?;
             }
             4 => info.offset_index_offset = i64_field(&mut chunk, field)?,
             6 => info.column_index_offset = i64_field(&mut chunk, field)?,
             _ => chunk.skip(field.kind)?,
         }
     }
-    Ok(info)
+    Ok(())
 }
 
 fn visit_column_metadata<'a>(
