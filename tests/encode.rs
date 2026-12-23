@@ -17,7 +17,8 @@ use std::process::Command;
 use compact_parquet_thrift::encode::{
     compress_snappy, delta_binary_bound, delta_byte_array_bound, delta_length_bound,
     encode_delta_bytes, encode_delta_i32, encode_delta_i64, encode_delta_length_bytes,
-    encode_hybrid, scratch_len, write_file, ChunkPlace, Column, ColumnValues, SNAPPY, UNCOMPRESSED,
+    encode_hybrid, scratch_len, write_file, write_footer, write_magic, write_row_group, ChunkPlace,
+    Column, ColumnValues, RowGroupFooter, SNAPPY, UNCOMPRESSED,
 };
 use compact_parquet_thrift::pages::{
     ColumnSpec, DecodeWorkspace, Identity, Inflate, PageAssembler, PageEvent, Physical, RawSnappy,
@@ -27,6 +28,7 @@ use compact_parquet_thrift::parquet::{footer_range, page_header, scan_footer};
 use compact_parquet_thrift::values::{
     DeltaBinary, DeltaByteArrays, DeltaByteParts, DeltaLengthByteArrays, HybridRle,
 };
+use compact_parquet_thrift::Reader;
 
 #[test]
 fn hybrid_rle_roundtrips_runs_literals_and_padding() {
@@ -251,6 +253,88 @@ fn file_roundtrips_through_the_page_reader_and_duckdb() {
 
 /// Integer and boolean chunks carry signed min/max (plain little-endian) and a null
 /// count; byte arrays and all-null chunks carry only the null count.
+/// `RowGroup` fields 5 and 6: where each group's first page starts, and its chunks' bytes on disk.
+#[test]
+fn footer_places_each_row_group() {
+    let dictionary = [70i64, -30];
+    let ids = [0u32; 64];
+    let plain = [7i32; 64];
+    let columns = [
+        Column {
+            name: "dict",
+            rows: 64,
+            codec: SNAPPY,
+            present: None,
+            values: ColumnValues::DictI64 {
+                dictionary: &dictionary,
+                ids: &ids,
+            },
+        },
+        Column {
+            name: "plain",
+            rows: 64,
+            codec: SNAPPY,
+            present: None,
+            values: ColumnValues::I32(&plain),
+        },
+    ];
+    let mut file = vec![0u8; 16 * 1024];
+    let mut scratch = vec![0u8; scratch_len(64, 512).unwrap()];
+    let mut table = vec![0u32; 256];
+    let mut at = write_magic(&mut file).unwrap();
+    let places = [(); 2].map(|()| {
+        let mut places = [ChunkPlace::default(); 2];
+        let out = &mut file[at..];
+        let len = write_row_group(out, 64, &columns, &mut places, &mut scratch, &mut table);
+        for place in &mut places {
+            place.offset += at as u64;
+            place.data_page_offset += at as u64;
+            place.dictionary_page_offset = place.dictionary_page_offset.map(|o| o + at as u64);
+        }
+        at += len.unwrap();
+        places
+    });
+    let groups = places.each_ref().map(|places| RowGroupFooter {
+        num_rows: 64,
+        columns: &columns,
+        places,
+    });
+    at += write_footer(&mut file[at..], &columns, &groups).unwrap();
+    let file = &file[..at];
+    let tail: [u8; 8] = file[at - 8..].try_into().unwrap();
+    let range = footer_range(at as u64, &tail).unwrap();
+
+    let mut footer = Reader::new(&file[range.start as usize..range.end as usize]);
+    let mut metadata = footer.structure().unwrap();
+    let mut read = Vec::new();
+    while let Some(field) = metadata.next_field().unwrap() {
+        if field.id != 4 {
+            metadata.skip(field.kind).unwrap();
+            continue;
+        }
+        for _ in 0..metadata.list_header().unwrap().len {
+            let mut group = metadata.structure().unwrap();
+            let mut numbers = Vec::new();
+            while let Some(field) = group.next_field().unwrap() {
+                match field.id {
+                    1 => group.skip(field.kind).unwrap(),
+                    id => numbers.push((id, group.i64().unwrap() as u64)),
+                }
+            }
+            read.push(numbers);
+        }
+    }
+    let expected = places.map(|[first, second]| {
+        let on_disk = first.compressed_size + second.compressed_size;
+        let uncompressed = first.uncompressed_size + second.uncompressed_size;
+        assert!(on_disk < uncompressed);
+        assert_eq!(first.dictionary_page_offset, Some(first.offset));
+        vec![(2, uncompressed), (3, 64), (5, first.offset), (6, on_disk)]
+    });
+    assert_eq!(read, expected);
+    assert_eq!(read[0][2], (5, 4));
+}
+
 #[test]
 fn footer_carries_chunk_statistics() {
     let i32_present = [0b0000_1011u8]; // -5, 9, null, 2

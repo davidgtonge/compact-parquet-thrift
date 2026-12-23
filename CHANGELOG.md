@@ -5,6 +5,16 @@ All notable changes to this crate are documented here. The format follows
 follows [Semantic Versioning](https://semver.org/) (pre-1.0: a minor bump may
 break the API).
 
+## [0.4.3] - Unreleased
+
+### Fixed
+
+- `encode::write_footer` (and so `write_file`) wrote each row group's compressed size as its
+  `file_offset`, field 5 of `RowGroup`, and gave no `total_compressed_size`. It now writes the
+  offset of the group's first page there, and the size in field 6. Column chunks' own offsets
+  and sizes were right, so files written before read back correctly; a reader that places row
+  groups by `file_offset` may be misled by them.
+
 ## [0.4.2] - 2026-12-19
 
 ### Changed

@@ -615,7 +615,11 @@ fn write_row_group_meta(
     }
     w.field_i64(2, uncompressed)?;
     w.field_i64(3, rg.num_rows)?;
-    w.field_i64(5, compressed)
+    // `file_offset`: where the group's first page starts.
+    if let Some(first) = rg.places.first() {
+        w.field_i64(5, thrift_i64(first.offset)?)?;
+    }
+    w.field_i64(6, compressed)
 }
 
 fn write_column_chunk(
