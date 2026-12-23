@@ -14,6 +14,9 @@ break the API).
   offset of the group's first page there, and the size in field 6. Column chunks' own offsets
   and sizes were right, so files written before read back correctly; a reader that places row
   groups by `file_offset` may be misled by them.
+- The footer writer records `column_orders`, `TYPE_ORDER` for every column, three bytes each.
+  It wrote `min_value` and `max_value` without them, and the format leaves such bounds undefined,
+  so a strict reader may ignore them.
 
 ## [0.4.2] - 2026-12-19
 

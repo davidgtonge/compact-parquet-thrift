@@ -563,7 +563,15 @@ fn write_file_metadata(
             for rg in row_groups {
                 w.structure(|w| write_row_group_meta(w, rg))?;
             }
-            w.field_binary(6, b"compact-parquet-thrift")
+            w.field_binary(6, b"compact-parquet-thrift")?;
+            // `column_orders`, without which the bounds in `Statistics` have no defined meaning:
+            // each leaf's values are ordered as its type says.
+            w.field_header(7, WireType::List)?;
+            w.list_header(WireType::Struct, thrift_len(schema_columns.len())?)?;
+            for _ in schema_columns {
+                w.structure(|w| w.field_struct(1, |_| Ok(())))?;
+            }
+            Ok(())
         })
         .map_err(thrift_error)?;
     Ok(writer.into_inner().len())
