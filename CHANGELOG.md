@@ -5,7 +5,7 @@ All notable changes to this crate are documented here. The format follows
 follows [Semantic Versioning](https://semver.org/) (pre-1.0: a minor bump may
 break the API).
 
-## [0.4.3] - Unreleased
+## [0.4.3] - 2026-12-23
 
 ### Fixed
 
