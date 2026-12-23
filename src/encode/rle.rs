@@ -1,8 +1,9 @@
 //! Hybrid RLE / bit-packed encoder.
 //!
 //! Runs of eight or more equal values become RLE. Anything shorter is flushed
-//! as one 8-value bit-packed group, padded with zeros. The logical value count
-//! lives in the page header, so that padding is not another value.
+//! as an 8-value bit-packed group, the last one padded with zeros. Groups that
+//! follow each other share a header. The logical value count lives in the page
+//! header, so that padding is not another value.
 
 use super::{is_present, Cursor, EncodeError, Result};
 
@@ -19,7 +20,19 @@ pub(crate) struct HybridRleWriter {
     literals: [u32; 8],
     nlit: usize,
     repeat: Option<Repeat>,
+    /// The bit-packed run being written, if one is.
+    packed: Option<PackedRun>,
 }
+
+/// A bit-packed run: where its header is, and its groups so far.
+#[derive(Debug, Clone, Copy)]
+struct PackedRun {
+    header: usize,
+    groups: u8,
+}
+
+/// The most groups a one-byte header counts.
+const MAX_GROUPS: u8 = 63;
 
 impl HybridRleWriter {
     pub(crate) const fn new(bit_width: u8) -> Result<Self> {
@@ -31,6 +44,7 @@ impl HybridRleWriter {
             literals: [0; 8],
             nlit: 0,
             repeat: None,
+            packed: None,
         })
     }
 
@@ -71,7 +85,10 @@ impl HybridRleWriter {
 
     fn flush_repeat(&mut self, out: &mut Cursor<'_>) -> Result<()> {
         match self.repeat.take() {
-            Some(run) => write_rle(self.bit_width, run.count, run.value, out),
+            Some(run) => {
+                self.packed = None;
+                write_rle(self.bit_width, run.count, run.value, out)
+            }
             None => Ok(()),
         }
     }
@@ -82,7 +99,21 @@ impl HybridRleWriter {
         }
         let mut group = [0u32; 8];
         group[..self.nlit].copy_from_slice(&self.literals[..self.nlit]);
-        write_bit_packed(self.bit_width, &group, out)?;
+        let run = match self.packed {
+            Some(run) if run.groups < MAX_GROUPS => PackedRun {
+                groups: run.groups + 1,
+                ..run
+            },
+            _ => {
+                let header = out.position();
+                out.write(&[0])?;
+                PackedRun { header, groups: 1 }
+            }
+        };
+        // Header count is the number of groups, not values.
+        out.set(run.header, (run.groups << 1) | 1);
+        self.packed = Some(run);
+        write_group(self.bit_width, &group, out)?;
         self.nlit = 0;
         Ok(())
     }
@@ -173,9 +204,8 @@ fn write_rle(bit_width: u8, count: u32, value: u32, out: &mut Cursor<'_>) -> Res
     out.write(&value.to_le_bytes()[..nbytes])
 }
 
-fn write_bit_packed(bit_width: u8, values: &[u32; 8], out: &mut Cursor<'_>) -> Result<()> {
-    // One group. Header count is the number of groups, not values.
-    out.write_uleb((1u64 << 1) | 1)?;
+/// One bit-packed group, without its run's header.
+fn write_group(bit_width: u8, values: &[u32; 8], out: &mut Cursor<'_>) -> Result<()> {
     let nbytes = usize::from(bit_width);
     if nbytes == 0 {
         return Ok(());

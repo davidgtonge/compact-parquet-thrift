@@ -40,6 +40,31 @@ fn hybrid_rle_roundtrips_runs_literals_and_padding() {
     roundtrip_hybrid(1, &[]);
 }
 
+/// Groups that follow each other share a header, up to the 63 that one byte counts.
+#[test]
+fn bit_packed_groups_share_a_header() {
+    let alternating = |values: usize| (0..values as u32).map(|n| n % 2).collect::<Vec<_>>();
+    let encoded = |values: &[u32]| {
+        let mut buf = vec![0u8; 4096];
+        let n = encode_hybrid(1, values, &mut buf).unwrap();
+        buf.truncate(n);
+        buf
+    };
+    // A header and a byte a group; a second header past 63 groups.
+    assert_eq!(encoded(&alternating(24)), [0b111, 0xaa, 0xaa, 0xaa]);
+    assert_eq!(encoded(&alternating(63 * 8)).len(), 1 + 63);
+    assert_eq!(encoded(&alternating(64 * 8)).len(), 2 + 64);
+    // A repeat ends the run, and the last group is padded.
+    let mut mixed = alternating(16);
+    mixed.extend([1; 20]);
+    mixed.extend(alternating(19));
+    assert_eq!(encoded(&mixed).len(), 3 + 2 + 4);
+    for values in [alternating(24), alternating(1000), mixed] {
+        roundtrip_hybrid(1, &values);
+        roundtrip_hybrid(5, &values);
+    }
+}
+
 fn roundtrip_hybrid(width: u8, values: &[u32]) {
     let mut buf = vec![0u8; values.len() * 8 + 64];
     let n = encode_hybrid(width, values, &mut buf).unwrap();

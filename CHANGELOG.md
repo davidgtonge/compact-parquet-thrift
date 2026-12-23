@@ -5,6 +5,14 @@ All notable changes to this crate are documented here. The format follows
 follows [Semantic Versioning](https://semver.org/) (pre-1.0: a minor bump may
 break the API).
 
+## [0.4.4] - 2026-12-23
+
+### Changed
+
+- The RLE / bit-packed encoder gives groups that follow each other one header, up to 63 of them,
+  where each had its own. Dictionary ids of one bit take half the bytes, and those of eight bits
+  a ninth less. `encode_hybrid`'s bytes change; what they decode to does not.
+
 ## [0.4.3] - 2026-12-23
 
 ### Fixed

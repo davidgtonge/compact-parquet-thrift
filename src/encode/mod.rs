@@ -307,6 +307,11 @@ impl<'a> Cursor<'a> {
         Ok(())
     }
 
+    /// Replace the byte at `at`, which was written before.
+    pub(crate) fn set(&mut self, at: usize, byte: u8) {
+        self.buf[at] = byte;
+    }
+
     pub(crate) fn write_uleb(&mut self, value: u64) -> Result<()> {
         let mut buf = [0u8; crate::varint::MAX_LEN];
         let len = crate::varint::encode(value, &mut buf);
