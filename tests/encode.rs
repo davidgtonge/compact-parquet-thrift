@@ -28,7 +28,7 @@ use compact_parquet_thrift::parquet::{footer_range, page_header, scan_footer};
 use compact_parquet_thrift::values::{
     DeltaBinary, DeltaByteArrays, DeltaByteParts, DeltaLengthByteArrays, HybridRle,
 };
-use compact_parquet_thrift::Reader;
+use compact_parquet_thrift::{Reader, WireType};
 
 #[test]
 fn hybrid_rle_roundtrips_runs_literals_and_padding() {
@@ -254,8 +254,9 @@ fn file_roundtrips_through_the_page_reader_and_duckdb() {
 /// Integer and boolean chunks carry signed min/max (plain little-endian) and a null
 /// count; byte arrays and all-null chunks carry only the null count.
 /// `RowGroup` fields 5 and 6: where each group's first page starts, and its chunks' bytes on disk.
+/// `FileMetaData` field 7: every column's bounds are in its type's order.
 #[test]
-fn footer_places_each_row_group() {
+fn footer_places_row_groups_and_orders_columns() {
     let dictionary = [70i64, -30];
     let ids = [0u32; 64];
     let plain = [7i32; 64];
@@ -307,7 +308,14 @@ fn footer_places_each_row_group() {
     let mut footer = Reader::new(&file[range.start as usize..range.end as usize]);
     let mut metadata = footer.structure().unwrap();
     let mut read = Vec::new();
+    let mut orders = Vec::new();
     while let Some(field) = metadata.next_field().unwrap() {
+        if field.id == 7 {
+            for _ in 0..metadata.list_header().unwrap().len {
+                orders.push(metadata.raw_value(WireType::Struct).unwrap());
+            }
+            continue;
+        }
         if field.id != 4 {
             metadata.skip(field.kind).unwrap();
             continue;
@@ -333,6 +341,8 @@ fn footer_places_each_row_group() {
     });
     assert_eq!(read, expected);
     assert_eq!(read[0][2], (5, 4));
+    // A struct whose field 1, `TYPE_ORDER`, is an empty struct.
+    assert_eq!(orders, [[0x1c, 0, 0]; 2]);
 }
 
 #[test]
